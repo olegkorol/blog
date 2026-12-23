@@ -1,0 +1,470 @@
+---
+title: "Your own PaaS on any server: deploying with Uncloud"
+date: 2026-12-19
+description: How to deploy apps from several repositories to your own VPS or bare-metal machines with Uncloud. Covers Caddy and TLS, DNS records, databases, volumes, staging next to production, and CI.
+tags:
+  [
+    dev,
+    docker,
+    self-hosting,
+  ]
+keywords:
+  [
+    uncloud,
+    self-hosting,
+    docker compose,
+    caddy,
+    vps,
+    bare metal,
+    hetzner,
+    deployment,
+  ]
+alternates:
+  canonical: /posts/self-hosting-with-uncloud
+---
+
+import { ClusterOverview } from '../../_components/uncloud/cluster-overview'
+import { DeployPipeline } from '../../_components/uncloud/deploy-pipeline'
+import { RequestFlow } from '../../_components/uncloud/request-flow'
+import { VolumePlacement } from '../../_components/uncloud/volume-placement'
+import { SharedCluster } from '../../_components/uncloud/shared-cluster'
+import { Note } from '../../_components/diagram'
+
+Platforms like Railway, Fly.io or Render made deploying feel like `git push`. The catch shows up later: per-seat pricing, egress fees, a database add-on that costs more than the server it runs on, or a feature you need that the platform doesn't offer.
+
+The other extreme is a €5 VPS and an evening of SSH, `docker compose up`, an nginx config copied from Stack Overflow, and certbot cron jobs. It works until you add a second app, a staging environment, or a second machine.
+
+[Uncloud](https://uncloud.run) sits in between. You point it at any Linux box you can SSH into (a Hetzner VPS, a DigitalOcean droplet, the old desktop in your closet) and it turns that box into something that feels a lot like a PaaS: `uc deploy` reads a Docker Compose file, builds your images, ships them to the server, puts them behind Caddy with automatic HTTPS, and rolls them out without downtime.
+
+I've been running two projects on it: a TypeScript monorepo (an API, a server-rendered marketing site and Postgres, with a full staging environment next to production) and a smaller single-container app with SQLite. Both deploy to the same cluster, alongside services from other repositories. This post covers everything I had to work out along the way.
+
+<ClusterOverview />
+
+## The mental model
+
+Uncloud is a network of Docker hosts that know about each other. A few parts are worth knowing:
+
+- **No control plane.** Every machine runs a small daemon, `uncloudd`, and keeps a full copy of the cluster state in [Corrosion](https://github.com/superfly/corrosion), a CRDT-replicated SQLite database built by Fly.io. There's no master node to babysit and no quorum to lose. You can talk to any machine to manage containers on any other.
+- **A WireGuard mesh.** Machines are connected through an automatically configured WireGuard network (`10.210.0.0/16` by default, one `/24` per machine). Containers get cluster IPs and reach each other across machines by name.
+- **No registry.** `uc deploy` builds the image wherever you run it and pushes it straight to the machines over SSH using [unregistry](https://github.com/psviderski/unregistry). Only the layers the machine doesn't already have are sent.
+- **Caddy as the front door.** A `caddy` service runs on every machine, listens on ports 80 and 443, and is configured automatically from your Compose files.
+- **Imperative, not declarative.** There's no reconciliation loop like in Kubernetes. The CLI does the work when you run it, then gets out of the way. The whole thing uses about 150 MB of RAM per machine.
+
+| You get | You give up |
+|---|---|
+| Your own hardware and prices, with no per-seat or egress markup | Managed backups, managed Postgres, someone else on call |
+| Docker Compose as the only config format | Kubernetes-level features: autoscaling, network policies, namespaces |
+| Zero-downtime rolling deploys, automatic HTTPS | A dashboard. It's CLI only |
+| Multi-machine, multi-cloud and bare metal in one cluster | Maturity. Uncloud is pre-1.0 (v0.22 at the time of writing) |
+
+## Setting up a machine
+
+Install the CLI on your laptop:
+
+```bash
+brew install psviderski/tap/uncloud
+# or: curl -fsS https://get.uncloud.run/install.sh | sh
+```
+
+Then point it at a fresh server. Uncloud supports Ubuntu 22.04+ and Debian 11+ on amd64 or arm64, with at least 1 vCPU and 512 MB of RAM. You need SSH key access as `root` or as a user with passwordless `sudo`:
+
+```bash
+uc machine init root@203.0.113.10 --name vps-1
+```
+
+That single command:
+
+1. installs Docker if it isn't there yet,
+2. installs `uncloudd` as a systemd service,
+3. creates the WireGuard interface and a Docker network attached to it,
+4. deploys Caddy on ports 80 and 443,
+5. reserves a free cluster domain like `x7k2qa.uncld.dev` and points it at the machine's IP,
+6. writes a context to `~/.config/uncloud/config.yaml` so that later `uc` commands know where to go.
+
+Adding a second machine (another cloud, or bare metal) is the same idea:
+
+```bash
+uc machine add root@198.51.100.20 --name home-1
+```
+
+<Note>
+**Firewall.** Open TCP 22 (SSH), 80 and 443 (Caddy; add UDP 443 for HTTP/3), and **UDP 51820** for WireGuard between machines. That last one is easy to forget on the first machine, because nothing needs it until you add a second one.
+</Note>
+
+### VPS or bare metal?
+
+To Uncloud they're the same thing: a Linux box it can reach over SSH. The one real difference is **inbound traffic**. WireGuard handles NAT traversal, so a machine behind your home router can join the mesh and run containers like any other. It just can't receive public HTTPS traffic unless you forward 80 and 443 to it. Two common patterns:
+
+- **All public:** every machine has a public IP and runs Caddy. Point DNS at all of them.
+- **Hybrid:** cheap public VPSs at the edge run Caddy and the stateless services, while the beefy machine at home or in a colo runs the database and the background workers. Traffic enters at the edge and reaches the home machine over WireGuard.
+
+Uncloud's managed DNS only creates records for machines that are reachable from the internet and run Caddy, so the hybrid setup works without extra configuration.
+
+### Contexts: one CLI, several clusters
+
+Every `uc` command runs against a **context**, a named list of SSH connections to a cluster's machines:
+
+```yaml filename="~/.config/uncloud/config.yaml"
+current_context: default
+contexts:
+  default:
+    connections:
+      - ssh: root@203.0.113.10
+      - ssh: root@203.0.113.11 # tried next if the first one doesn't answer
+```
+
+`uc ctx ls` lists your contexts and `uc ctx use <name>` switches between them. If you run more than one cluster, pin the right one inside the Compose file with a top-level `x-context: prod`, so a deploy from the wrong terminal tab can't reach the wrong cluster.
+
+## Your first deploy
+
+Here is a realistic Compose file for an API. Apart from three `x-` keys, it's plain Docker Compose:
+
+```yaml filename="compose.uncloud.yaml"
+name: shop
+
+services:
+  shop-api:
+    build:
+      context: .
+      dockerfile: apps/server/Dockerfile
+      # Build for the server's CPU, not your laptop's. An Apple Silicon
+      # build otherwise fails on an x86 server with "exec format error".
+      platforms: [linux/amd64]
+    platform: linux/amd64
+    init: true
+    # Read on YOUR machine at deploy time and passed to the container,
+    # so secrets never end up in the image.
+    env_file:
+      - apps/server/.env.production
+    # Public HTTPS via Caddy: hostname → container port.
+    x-ports:
+      - api.example.com:3000/https
+    # One-off container from the new image, before any rollout.
+    x-pre_deploy:
+      command: bun /app/migrate.mjs
+      timeout: 5m
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://localhost:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+      start_interval: 1s
+```
+
+```bash
+uc deploy -f compose.uncloud.yaml
+```
+
+`uc deploy` prints a plan of what it's about to create, replace or remove, and waits for you to confirm. **Read it every time**, especially on a shared cluster (more on that below). In CI you skip the prompt with `--yes`. Once you confirm, this happens:
+
+<DeployPipeline />
+
+A few details from that animation are worth spelling out:
+
+- **Images are tagged from git.** A built service gets a tag like `shop/shop-api:2026-12-19-141502.84d33bb` (commit date plus short SHA), with `.dirty` added for uncommitted changes. This makes "what's running right now?" a one-liner (`uc inspect shop-api`), and my CI pipeline uses it to skip deploys when nothing changed.
+- **Health checks make deploys faster, not just safer.** After a new container starts, Uncloud watches it for 5 seconds by default. With a `healthcheck`, the rollout moves on as soon as the container reports `healthy`. `start_interval: 1s` keeps the start phase short, so the steady-state `interval` doesn't add 30 seconds to every deploy.
+- **A failed rollout leaves the old container serving.** The new container is stopped (and kept, so you can read its logs) and the deploy stops. Running `uc deploy` again retries from there.
+- **There is no `uc down`.** To remove things, use `uc rm shop-api`. Named volumes survive that until you run `uc volume rm`.
+
+## TLS and Caddy
+
+You never write a Caddyfile for the common case. Every `x-ports` entry with `/https` becomes a site block in a Caddyfile that Uncloud generates. It's re-rendered and hot-reloaded every time a container starts, stops, or changes health, and it's identical on every machine:
+
+```yaml
+x-ports:
+  - example.com:3001/https # apex
+  - www.example.com:3001/https # same port, second hostname
+  - api.example.com:3000/https # different port, different hostname
+  - 3000/https # no hostname → <service>.<cluster-domain>
+  - 127.0.0.1:5432:5432@host # raw TCP on the host, bypassing Caddy
+```
+
+Caddy gets a Let's Encrypt certificate for each hostname as soon as its route appears. Since v0.22 the certificates live in **cluster storage**, so all machines share one certificate per hostname instead of each machine requesting its own. You can see what Caddy is actually serving with:
+
+```bash
+uc caddy config | grep -A4 api.example.com
+uc caddy cert ls
+```
+
+The generated config wraps every upstream in a `common_proxy` snippet that retries failed requests against other replicas and marks a failing upstream as unhealthy for 30 seconds. That gives you passive health checking for free.
+
+<RequestFlow />
+
+### When you need more: `x-caddy`
+
+Redirects, basic auth, headers and path routing all go through `x-caddy`, a per-service Caddyfile snippet that's merged into the shared config. My staging site sits behind HTTP basic auth like this, enforced by Caddy before a request ever reaches the app:
+
+```yaml filename="compose.uncloud.web.staging.yaml"
+services:
+  shop-web-staging:
+    # ...
+    environment:
+      # Server-side rendering talks to the API inside the cluster,
+      # not out through Caddy and back in.
+      SERVER_URL: http://shop-api-staging.internal:3000
+    x-caddy: |
+      staging.example.com {
+        basic_auth {
+          ${STAGING_USER:?set STAGING_USER} ${STAGING_HASH:?set STAGING_HASH}
+        }
+        reverse_proxy {{upstreams 3001}} {
+          import common_proxy
+        }
+      }
+```
+
+Three things to know:
+
+1. **`x-caddy` replaces HTTP ports in `x-ports`.** You can't combine them for the same service (host-mode TCP/UDP ports are fine).
+2. **`{{upstreams 3001}}` is a Go template.** It expands to the healthy container IPs of the service, for example `10.210.0.4:3001 10.210.1.7:3001`. `{{upstreams "shop-api" 3000}}` targets *another* service, which is how you route `/api/*` on one hostname to a different service.
+3. **The `${VAR:?message}` syntax makes the deploy fail when a variable is missing**, instead of publishing staging without a password. Put bcrypt hashes in single quotes in `.env` (`STAGING_HASH='$2y$12$…'`). Otherwise Compose reads each `$` as the start of a variable and mangles the hash.
+
+Two services claiming the same hostname usually don't take the cluster down: Uncloud validates every snippet with `caddy adapt` and skips the conflicting one, leaving a comment in `uc caddy config`. That's good for uptime, but it fails silently, so check the config after adding a hostname. Some errors can still slip past validation and stop Caddy from loading the config at all, so `uc caddy logs` is the next place to look.
+
+## Pointing DNS at your services
+
+There are two ways to do it.
+
+**The cluster domain.** `uc machine init` reserved something like `x7k2qa.uncld.dev`, and Uncloud keeps its wildcard record in sync with the IPs of your public machines. Any service with a port but no hostname is immediately reachable at `https://<service>.x7k2qa.uncld.dev`. That's great for previews and internal tools. `uc dns show` prints the domain.
+
+**Your own domain.** Point your names *at the cluster domain* rather than at raw IPs, so that adding or replacing a machine never requires a DNS change. This is the layout I use for an app with an API, a marketing site and a staging environment:
+
+| Host | Type | Value | Serves |
+|---|---|---|---|
+| `@` | ALIAS / ANAME (or A) | `x7k2qa.uncld.dev` (or the machine IP) | Production web |
+| `api` | CNAME | `x7k2qa.uncld.dev` | Production API |
+| `staging` | CNAME | `x7k2qa.uncld.dev` | Staging web |
+| `*.staging` | CNAME | `x7k2qa.uncld.dev` | Staging API, and any future staging service |
+
+Some DNS rules to keep in mind:
+
+- **The apex can't be a CNAME.** Use your provider's ALIAS/ANAME/CNAME-flattening, or a plain A record per public machine.
+- **A wildcard doesn't cover the name it sits under.** `*.staging.example.com` matches `api.staging.example.com` but not `staging.example.com`, which needs its own record.
+- **Putting staging under a `staging.` subdomain pays off.** One wildcard covers every future staging service, and you can scope staging cookies to `.staging.example.com` so they never reach production.
+- **DNS is not routing.** Every hostname resolves to the same Caddy instances, and Caddy routes by `Host` header. A record without an `x-ports` entry behind it just gets a TLS error, and Caddy only requests certificates for hostnames a deployed service lists.
+
+<Note title="Behind Cloudflare?">
+If you turn on Cloudflare's proxy (the orange cloud), there are now **two** proxies appending to `X-Forwarded-For`. Any IP-based rate limiting in your app has to trust two hops instead of one. Otherwise every visitor shares Caddy's or Cloudflare's address and therefore one rate-limit bucket.
+</Note>
+
+## Databases and volumes
+
+Uncloud doesn't hide the most important fact about state: **a Docker volume lives on exactly one machine**. There's no replicated storage layer. Instead, the scheduler keeps every service on the machine that holds its named volumes. So the only placement decision that matters is the first one:
+
+<VolumePlacement />
+
+### Postgres inside the cluster
+
+```yaml filename="compose.uncloud.yaml"
+services:
+  shop-db:
+    image: postgres:18
+    env_file:
+      - apps/server/.env.production # Postgres only uses POSTGRES_PASSWORD
+    environment:
+      POSTGRES_DB: shop
+      POSTGRES_USER: postgres
+    volumes:
+      # Postgres 18 images keep data in a versioned subfolder,
+      # so mount the parent directory.
+      - shop-db-data:/var/lib/postgresql
+    x-machines: vps-1 # decide where the data lives, before the first deploy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d shop"]
+      interval: 10s
+
+volumes:
+  shop-db-data:
+```
+
+There are no `x-ports` on purpose. The database is reachable only inside the cluster, as `shop-db.internal:5432`, so the API's connection string looks like this:
+
+```bash
+DATABASE_URL=postgresql://postgres:<password>@shop-db.internal:5432/shop
+```
+
+<Note tone="warn" title="Flat network">
+The internal network has no isolation between services. **Every** container on the cluster, including other repositories' services, can reach `shop-db.internal:5432`. The password is the only gate, so make it a long random one (hex only, since it goes into URLs: `openssl rand -hex 24`).
+</Note>
+
+### The first-deploy chicken-and-egg
+
+This one cost me an evening. `x-pre_deploy` runs *before any new container of the deploy is rolled out*, and on a fresh cluster that included the database defined in the same file. My first deploy failed in the hook with `getaddrinfo ENOTFOUND shop-db.internal`. Nothing was rolled out, but nothing worked either. Uncloud's own migration example adds `depends_on: [db]` to the app service, so try that first. If your hook still runs before the database exists, start the database alone once:
+
+```bash
+uc deploy -f compose.uncloud.yaml shop-db   # first time only
+uc deploy -f compose.uncloud.yaml           # every time after
+```
+
+### Backups, restores and one-off commands
+
+The database has no published port, but there are two ways in. `uc proxy shop-db 5432` tunnels it to `localhost:5432` for your GUI client of choice, and `uc exec` runs commands inside any container (with `-T` it pipes stdin and stdout like `docker exec -i`):
+
+```bash
+# Backup to your laptop
+uc exec -T shop-db pg_dump -U postgres -Fc shop > shop-$(date +%F).dump
+
+# Restore a dump into a fresh, empty database
+uc exec -T shop-db pg_restore -U postgres -d shop --no-owner --no-acl < shop.dump
+
+# Run a seed script that's bundled into the API image
+uc exec shop-api bun /app/seed.mjs
+```
+
+That last pattern is worth planning for: **bundle your operator scripts (migrate, seed, export) into the production image.** The image has no repo checkout and no dev dependencies, so a script that isn't bundled can't run on the server.
+
+Nothing backs up a volume automatically. Schedule the `pg_dump` above (from CI or a cron job), or use a managed database. Neon or Supabase work fine: point `DATABASE_URL` at them and deploy only the API service. The trade-off is a network round trip per query, so pick the region closest to your server.
+
+### SQLite + Litestream
+
+For the smaller app, the database is a SQLite file on a volume, `file:/data/app.db`. Two details matter here.
+
+**The update order.** A single replica with a volume deploys `stop-first` by default (two containers writing the same SQLite file is how you corrupt it). My app runs its migrations on startup, so I make that explicit and keep the gap short:
+
+```yaml filename="compose.uncloud.yaml"
+services:
+  web:
+    # ...
+    volumes:
+      - web-data:/data
+    stop_grace_period: 3s
+    deploy:
+      update_config:
+        order: stop-first
+```
+
+**Backups via a sidecar.** [Litestream](https://litestream.io) streams the SQLite WAL to S3-compatible storage (Hetzner Object Storage, R2, B2). It runs as a second service that mounts the same named volume. Uncloud only schedules a service on machines that hold the named volumes it mounts, so the sidecar lands next to the app automatically.
+
+<Note tone="warn" title="Bind mounts point at the server">
+A host bind mount like `./litestream.yml:/etc/litestream.yml` resolves on the **remote machine**, which doesn't have your repo. `uc deploy` doesn't upload files. Bake config files into an image instead (`FROM litestream/litestream` + `COPY litestream.yml /etc/`), or use Compose `configs`.
+</Note>
+
+## Many repos, one cluster
+
+This is where Uncloud stops feeling like a single-app tool. Nothing ties a cluster to a repository. Any repo with a Compose file and SSH access can `uc deploy` to it, and every service ends up behind the same Caddy, on the same mesh. I run two unrelated projects, plus staging and production of one of them, on the same Hetzner machine.
+
+There's one rule you have to internalise first. **Uncloud has no namespaces.** Unlike `docker compose`, it does *not* prefix service names with the project name:
+
+| What | Scope | Consequence |
+|---|---|---|
+| Service names | Cluster-global | Deploying `web` from repo B *updates* repo A's `web` |
+| Named volumes | Cluster-global | Two repos using `db-data` share one database directory |
+| Hostnames | Cluster-global | Duplicate hostnames: one route is skipped |
+| Network | Flat | Every service can reach every other at `<name>.internal` |
+
+<SharedCluster />
+
+The fix is a naming convention you never break: **prefix everything with the project**, and suffix staging. Here's the full matrix for one app:
+
+| File | Services | Hostname | Settings |
+|---|---|---|---|
+| `compose.uncloud.yaml` | `shop-api`, `shop-db` | `api.example.com` | `apps/server/.env.production` |
+| `compose.uncloud.staging.yaml` | `shop-api-staging`, `shop-db-staging` | `api.staging.example.com` | `apps/server/.env.staging` |
+| `compose.uncloud.web.yaml` | `shop-web` | `example.com` | `apps/web/.env.production` |
+| `compose.uncloud.web.staging.yaml` | `shop-web-staging` | `staging.example.com` | `apps/web/.env.staging` |
+
+A few decisions in there are deliberate:
+
+- **One file per app and environment, rather than overrides.** You *can* layer files (`uc deploy -f compose.yaml -f compose.prod.yaml`), but separate files make it structurally impossible for a staging deploy to touch a production service. Their names simply don't appear in the staging file.
+- **Hostnames are written in the file, not in env vars.** They aren't secret, and a stale `.env` can then never publish staging under the production hostname.
+- **API and web are separate files**, so each deploys independently. The deploy order is API first, then web.
+- **Each env file is read locally at deploy time** (`env_file`) and passed to the container. Nothing secret is in the image, the repo, or your shell.
+
+<Note title="Secrets at rest">
+Environment values end up **unencrypted** in the cluster state and in Docker's container config on each machine. Anyone with root on the server can read them. Uncloud's [`secret://`](https://uncloud.run/docs/concepts/secrets) references can at least pull values from a password manager at deploy time (`x-command: op read "op://prod/shop/db"`), so they never sit in a file on your laptop.
+</Note>
+
+## Deploying from CI
+
+Locally, `uc deploy` is all you need. For GitHub Actions, the job has to recreate what your laptop has: the `uc` binary, an SSH key, and a context. My setup splits into a composite action and one workflow per app and environment.
+
+**Install a pinned `uc`**, verify its checksum, and keep the version in step with the daemon on your machines (`uc machine ls` shows it):
+
+```bash
+version=v0.22.0
+base=https://github.com/psviderski/uncloud/releases/download/$version
+curl -fsSL -O "$base/uc_linux_amd64.tar.gz" -O "$base/checksums.txt"
+grep " uc_linux_amd64.tar.gz\$" checksums.txt | sha256sum -c -
+tar -xzf uc_linux_amd64.tar.gz uc && sudo install -m 0755 uc /usr/local/bin/uc
+```
+
+**Write a config that lists every machine**, so a deploy still works when one machine is down. `uc` tries the connections in order:
+
+```yaml filename="$RUNNER_TEMP/uncloud/config.yaml"
+current_context: ci
+contexts:
+  ci:
+    connections:
+      - ssh: "root@203.0.113.10"
+      - ssh: "root@203.0.113.11"
+```
+
+…and point `UNCLOUD_CONFIG` at it.
+
+**Pin host keys.** `uc` passes `StrictHostKeyChecking=accept-new` to `ssh`, which would trust any machine on first contact. Store `ssh-keyscan -t ed25519 <ip>` output as a variable, write it to `~/.ssh/known_hosts`, and set `StrictHostKeyChecking yes` in `~/.ssh/config`. Use a **dedicated deploy key** for GitHub, so you can revoke it without touching your own. And be honest with yourself about what it is: root on the machine, which means control over every repo's services on the cluster.
+
+The deploy step itself is the command you'd type locally, with the env file written from a repository secret:
+
+```yaml filename=".github/workflows/deploy-api.yml"
+- name: Write the API's environment
+  env:
+    SERVER_ENV: ${{ secrets.PRODUCTION_SERVER_ENV }}
+  run: |
+    umask 077
+    printf '%s\n' "$SERVER_ENV" > apps/server/.env.production
+
+- name: Build and deploy
+  env:
+    UNCLOUD_FAILED_CONTAINER_LOGS_TAIL: "50"
+  run: uc deploy -f compose.uncloud.yaml --yes shop-api
+
+- name: Check the public URL
+  # Caddy needs a few seconds after "healthy" to load the route + cert.
+  run: curl -fsS --retry 10 --retry-delay 6 --retry-all-errors https://api.example.com/health
+
+- name: Remove the environment file
+  if: always()
+  run: rm -f apps/server/.env.production
+```
+
+Some refinements that paid off:
+
+- **Name the service explicitly** (`uc deploy … shop-api`). That way CI never deploys the database, which is started once by hand.
+- **Use a `concurrency` group per service** with `cancel-in-progress: false`, so two deploys of the same service queue up instead of one being cancelled halfway through a rollout.
+- **Validate the env secret before building.** For example, check that `BETTER_AUTH_URL` matches *this* target's origin. That catches a staging file pasted into the production secret.
+- **Skip unchanged apps.** Read the running image tag with `uc inspect`, extract the commit SHA, and diff it against `HEAD`. Comparing against what *actually runs* (rather than the last tag) means a failed or manual deploy never causes a change to be skipped.
+- **Push to `main` deploys staging, a `v*` tag deploys production.** Rolling back means running the production workflow on the previous tag. It rebuilds that commit and deploys it, though migrations are not rolled back.
+
+### Clean up your images (seriously)
+
+Uncloud never deletes old images. Every deploy adds one, and an API image can be gigabytes. **A full disk took down my whole cluster**, every repo's services included. After each successful deploy, CI now removes all but the newest image of *that* service:
+
+```bash
+uc image ls shop/shop-api           # list this service's tags
+uc image rm --yes shop/shop-api:<old-tag> ...
+```
+
+Don't run `docker image prune -a` on a shared machine. It also removes images that belong to other repos' stopped services. Also watch for failed `x-pre_deploy` containers, which Uncloud keeps for inspection: they hold on to their image until you `uc rm` them.
+
+## Checklist
+
+The short version of everything above:
+
+- [ ] Firewall: TCP 22/80/443, UDP 443, **UDP 51820** between machines
+- [ ] `platforms: [linux/amd64]` (or arm64) on every `build:`, so a laptop build runs on the server
+- [ ] Every service, volume and hostname prefixed per project, plus `-staging`
+- [ ] A `healthcheck` with `start_interval` on every service
+- [ ] Databases pinned with `x-machines`, never published, with a long password
+- [ ] First deploy: database alone, then everything
+- [ ] Hostnames CNAMEd to the cluster domain, staging under its own wildcard
+- [ ] Operator scripts bundled into the image, config files baked in rather than bind-mounted
+- [ ] A backup that actually runs on a schedule, and a restore you've tested once
+- [ ] Old images pruned after each deploy, and `df -h` checked now and then
+- [ ] Read the plan `uc deploy` prints before you confirm
+
+## Conclusion
+
+What I like most about Uncloud is how little of it there is. It's Docker, Caddy and WireGuard, tied together by a CLI that does what you'd do by hand, only faster and without typos. The Compose file I use locally is nearly the one I deploy, a new project on the existing cluster takes a Compose file and two DNS records, and a staging environment is a copy of that file with different names.
+
+It's not a managed platform. You own the backups, the disk space and the security patches, and there are sharp edges, like the global names and the first-deploy ordering. But for side projects, internal tools and early-stage products, it gets you most of the PaaS experience on hardware that costs a fraction of the price.
