@@ -1,0 +1,318 @@
+---
+title: "Lightweight queues with Redis: every approach and its trade-offs"
+date: 2026-12-24
+description: Lists, reliable lists, Pub/Sub, Streams, sorted sets, sets and keyspace notifications. How to build a queue with each, what you lose when a worker crashes, and which one to pick.
+tags:
+  [
+    dev,
+    redis,
+    backend,
+  ]
+keywords:
+  [
+    redis queue,
+    redis job queue,
+    redis streams vs lists,
+    BLMOVE,
+    BRPOP,
+    delayed jobs,
+    visibility timeout,
+    redis pub/sub,
+    BullMQ,
+    Sidekiq,
+    Celery,
+  ]
+alternates:
+  canonical: /posts/redis-queues
+---
+
+import { Note } from '../../_components/diagram'
+
+If Redis is already in your stack, you have a queue without running another service. The catch is that there isn't one way to build it. There are several, and they differ most in what happens when things go wrong.
+
+Before picking one, answer three questions:
+
+1. If a worker crashes halfway through a job, is it OK to lose that job?
+2. Does each job go to **one** worker, or does every consumer need every message?
+3. Do you need delays, retries or priorities?
+
+## The short version
+
+| Approach | Survives a worker crash | Each message goes to | Delays / priority | Effort |
+|---|---|---|---|---|
+| [List](#1-list-lpush--brpop) | No | One worker | Priority by key order | Tiny |
+| [List with a processing list](#2-reliable-list-blmove) | Yes, with a recovery job | One worker | Priority is awkward | Medium |
+| [Pub/Sub](#3-pubsub-not-really-a-queue) | No | Every connected subscriber | No | Tiny |
+| [Stream, plain `XREAD`](#4-stream-without-a-group) | Yes, if you save your position | Every reader | No | Small |
+| [Stream with a consumer group](#5-stream-with-a-consumer-group) | Yes, if you claim pending entries | One worker per group | No | Medium |
+| [Sorted set](#6-sorted-set-delays-priorities-and-timeouts) | Yes, with a visibility timeout | One worker | Either, from one score | Medium |
+| [Set](#7-set-unique-unordered-work) | No | One worker | No | Tiny |
+| [Keyspace notifications](#8-keyspace-notifications-avoid) | No | Every connected subscriber | Unreliable delays | Avoid |
+
+The examples below were run on Redis 8.12.
+
+## 1. List: `LPUSH` + `BRPOP`
+
+The classic. Producers push on one end, workers block on the other.
+
+```bash
+LPUSH jobs a b          # producer
+BRPOP jobs 5            # worker: wait up to 5 s → "jobs", "a"
+```
+
+`BRPOP` also gives you simple priorities. It takes several keys and serves them in the order you list them:
+
+```bash
+BRPOP jobs:high jobs:low 5   # "low" is only served when "high" is empty
+```
+
+**Pros**
+- Two commands, and nothing to set up or clean up
+- Fast: pushing and popping are O(1)
+- No polling, because workers block until work arrives
+
+**Cons**
+- **A job is gone the moment it's popped.** If the worker crashes, so does the job
+- No retries, delays or record of what's in progress
+- With strict priorities, a busy high queue starves the low one
+
+**Use it for** work you can afford to lose or can easily regenerate: warming a cache, refreshing a thumbnail.
+
+## 2. Reliable list: `BLMOVE`
+
+Instead of popping a job, move it atomically to a list that belongs to the worker. Delete it from there only when it's done. This is the [pattern from the Redis docs](https://redis.io/docs/latest/commands/lmove/).
+
+```bash
+BLMOVE {jobs}:ready {jobs}:processing:w1 RIGHT LEFT 5   # take
+# ... do the work ...
+LREM {jobs}:processing:w1 1 job-1                       # done
+```
+
+The move protects the job, but nothing brings it back by itself. You need a recovery step. One way: every worker keeps a heartbeat key alive (`SET {jobs}:alive:w1 1 EX 30`, refreshed every few seconds), and a periodic task empties the processing lists of workers whose key has expired:
+
+```lua filename="recover.lua"
+-- KEYS[1] = ready, KEYS[2] = a worker's processing list, KEYS[3] = its heartbeat
+if redis.call('EXISTS', KEYS[3]) == 1 then
+  return 0 -- still alive
+end
+local moved = 0
+while redis.call('LMOVE', KEYS[2], KEYS[1], 'LEFT', 'RIGHT') do
+  moved = moved + 1
+end
+return moved
+```
+
+The recovery task also has to know which workers exist, for example from a set each worker adds itself to on startup. Give each process a new ID instead of reusing a name: if `w1` restarts before the recovery task runs, its new heartbeat hides the job it left behind.
+
+**Pros**
+- At-least-once delivery with plain lists
+- Workers still block, so latency stays low
+- You can see exactly what each worker is holding
+
+**Cons**
+- You write the heartbeat and recovery yourself
+- A worker that's only stalled looks dead, so its job runs twice
+- No delivery counter: a job that crashes workers loops until you count attempts yourself
+- `LREM` matches by value, so every job needs a unique ID
+
+The braces in `{jobs}` matter in Redis Cluster. `BLMOVE` needs both keys in the same hash slot, and only the part in braces is hashed.
+
+## 3. Pub/Sub: not really a queue
+
+`PUBLISH` sends a message to whoever is subscribed right now, and stores nothing:
+
+```text
+> PUBLISH jobs job-1
+(integer) 0
+```
+
+That `0` is the number of subscribers who received it. The message is gone.
+
+**Pros**
+- Very simple, with instant fan-out to many subscribers
+
+**Cons**
+- No storage, acknowledgement or replay: at-most-once
+- A subscriber that's restarting misses everything sent meanwhile
+- Every subscriber gets every message, so you can't share work between workers
+
+**Use it for** live notifications, cache invalidation hints, or a doorbell that tells workers to look at a real queue.
+
+## 4. Stream without a group
+
+A stream is an append-only log. With `XREAD`, each reader tracks its own position, and reading removes nothing:
+
+```bash
+XADD events '*' type signup
+XREAD BLOCK 5000 STREAMS events 1798097114609-0   # everything after this ID
+```
+
+**Pros**
+- Every reader gets every message
+- A reader that was offline catches up from the last ID it saved
+- New consumers can replay history
+
+**Cons**
+- Doesn't share work: ten readers means ten times the processing
+- Saving the position is your job
+- The stream grows until you trim it
+
+<Note tone="warn" title="Careful with $">
+`$` means "only entries added after this call". Use it for the first read at most. If you pass `$` every time, you miss whatever arrives between two calls.
+</Note>
+
+**Use it for** broadcasting events that consumers must not miss, such as the changes each instance needs to keep a local cache up to date.
+
+## 5. Stream with a consumer group
+
+A consumer group shares a stream between workers. Redis remembers each delivered message until it's acknowledged:
+
+```bash
+XGROUP CREATE orders workers $ MKSTREAM
+XADD orders '*' order 1001
+XREADGROUP GROUP workers w1 COUNT 1 BLOCK 5000 STREAMS orders >
+XACK orders workers <id>
+```
+
+Several groups can read the same stream, so billing and email can each process every order, with many workers inside each group.
+
+**Pros**
+- Acknowledgements and a pending list are built in
+- Delivery counts, which make dead-lettering easy
+- Work sharing **and** fan-out on the same data
+- History and replay
+
+**Cons**
+- Crashed workers' messages are **not** redelivered unless you claim them (`XAUTOCLAIM`, or `XREADGROUP … CLAIM` on 8.4+)
+- `XACK` doesn't delete anything, so you need trimming or `XACKDEL` (8.2+, with `ACKED` if there are several groups)
+- No delays or priorities
+- More concepts to learn, and several ways to [lose messages by accident](/posts/redis-streams-lost-messages)
+
+Some of these stream commands are recent. If you use a managed or Redis-compatible server, check that it has them.
+
+**Use it for** most work that mustn't be lost.
+
+## 6. Sorted set: delays, priorities and timeouts
+
+A sorted set orders members by a score. What the score means is up to you.
+
+**As a priority queue**, the score is the priority:
+
+```bash
+ZADD pq 5 report 1 password-reset
+BZPOPMIN pq 5        # → "password-reset"
+```
+
+Members with equal scores come out in lexicographical order, not in the order you added them. And `BZPOPMIN` removes the job, so a crash loses it, just like `BRPOP`.
+
+**As a delayed queue with retries**, the score is the time when a job becomes visible. A worker doesn't remove a job to claim it. It pushes the job's score into the future. If it finishes, it deletes the job. If it crashes, the job becomes visible again. This is a visibility timeout, as found in Amazon SQS:
+
+```lua filename="claim.lua"
+-- KEYS[1] = queue (score = when the job becomes visible, in ms)
+-- KEYS[2] = hash of delivery counts
+-- ARGV[1] = visibility timeout in ms
+local t = redis.call('TIME')
+local now = t[1] * 1000 + math.floor(t[2] / 1000)
+local due = redis.call('ZRANGE', KEYS[1], '-inf', now, 'BYSCORE', 'LIMIT', 0, 1)
+if #due == 0 then return nil end
+redis.call('ZADD', KEYS[1], now + ARGV[1], due[1])
+return { due[1], redis.call('HINCRBY', KEYS[2], due[1], 1) }
+```
+
+```bash
+redis-cli ZADD {q} 0 job-1                              # run now
+redis-cli ZADD {q} 1893456000000 job-2                  # run later: 1 Jan 2030, Unix time in ms
+redis-cli --eval claim.lua {q} {q}:attempts , 30000     # → job-1, attempt 1
+redis-cli ZREM {q} job-1                                # done
+redis-cli HDEL {q}:attempts job-1
+```
+
+**Pros**
+- Delays, retries with backoff and crash recovery from one structure
+- No separate recovery process
+- You can list, reschedule or cancel a specific job
+
+**Cons**
+- A script can't block, so workers have to poll
+- Each operation is O(log N) rather than O(1)
+- A job that runs longer than the timeout runs twice, unless the worker extends it (`ZADD {q} XX <new time> job-1`)
+- Members are unique: adding the same value again just moves it
+
+That last one is a feature for "debounce this task" and a trap if you store payloads as members. Store an ID, and keep the payload in a hash.
+
+**Use it for** scheduled jobs and retry backoff, often next to a list or stream that handles the immediate work.
+
+## 7. Set: unique, unordered work
+
+A set ignores duplicates, which suits "something about this item changed, go and recompute it":
+
+```text
+> SADD dirty user:7
+(integer) 1
+> SADD dirty user:7
+(integer) 0
+> SADD dirty user:9
+(integer) 1
+> SPOP dirty 10
+1) "user:9"
+2) "user:7"
+```
+
+**Pros**
+- A hundred changes to one item become one job
+- Easy batching with `SPOP key count`
+
+**Cons**
+- No order
+- No blocking pop, so you poll
+- `SPOP` removes the item, so a crash loses it
+
+## 8. Keyspace notifications: avoid
+
+It's tempting to schedule a job by setting a key with a TTL and listening for its expiry:
+
+```bash
+CONFIG SET notify-keyspace-events Ex
+SUBSCRIBE __keyevent@0__:expired
+SET timer:job-1 1 PX 500
+```
+
+It works in a demo, and fails in ways you can't fix:
+
+- The events go over Pub/Sub, so anything sent while you're disconnected is [lost](https://redis.io/docs/latest/develop/pubsub/keyspace-notifications/)
+- The event fires when Redis **deletes** the key, which can be well after the TTL ran out
+- You get the key name only, never the value
+- In a cluster, you have to subscribe to every node
+
+Use a sorted set for delayed jobs.
+
+## Or use a library
+
+Good libraries have already handled most of the edge cases, and they're built from the pieces above:
+
+| Library | Language | Worth knowing |
+|---|---|---|
+| [BullMQ](https://docs.bullmq.io/) | Node.js | At-least-once, with [stalled job](https://docs.bullmq.io/guide/jobs/stalled) recovery. Delays, priorities, retries |
+| [Sidekiq](https://github.com/sidekiq/sidekiq/wiki/Reliability) | Ruby | The free version fetches with `BRPOP`, so a killed process loses its jobs. Sidekiq Pro's `super_fetch` uses `LMOVE` |
+| [Celery](https://docs.celeryq.dev/en/stable/getting-started/backends-and-brokers/redis.html) (Redis broker) | Python | Unacknowledged tasks are redelivered after a visibility timeout, one hour by default. Set `task_acks_late`, or tasks are acknowledged before they run, and look at `task_reject_on_worker_lost` for a killed child process |
+| [RQ](https://python-rq.org) | Python | Small and list-based, moving jobs to an intermediate list with `LMOVE` when a worker listens on a single queue |
+
+Read how your library behaves when a worker is killed. The defaults don't all protect you.
+
+## What applies to all of them
+
+- **Redis can lose acknowledged writes.** Replication is asynchronous, so a failover can drop the latest jobs, and with AOF on, `appendfsync everysec` can lose about a second on a crash. [`WAIT`](https://redis.io/docs/latest/commands/wait/) and [`WAITAOF`](https://redis.io/docs/latest/commands/waitaof/) narrow the gap but don't make Redis strongly consistent.
+- **Set `maxmemory-policy noeviction`.** A cache eviction policy may delete your queue. Better still, don't share an instance with a cache.
+- **Everything lives in memory.** A stuck consumer means a growing queue. Alert on its length and on the age of the oldest job.
+- **Blocking commands occupy a connection.** Give each blocking worker its own.
+- **At-least-once means duplicates.** Make handlers [safe to repeat](/posts/retries-and-side-effects).
+
+## Which one should you pick?
+
+- Losing a job is fine: **list**
+- Jobs mustn't be lost: **stream with a consumer group**
+- Delays, retries or priorities: **sorted set**, or a **library** and skip the plumbing
+- Every instance needs every message, live: **Pub/Sub** if misses are fine, **stream with `XREAD`** if not
+- Many updates to the same item: **set**
+
+And consider not using Redis when a job must be created in the same transaction as a database row (a Postgres table with `FOR UPDATE SKIP LOCKED` does that), when you need weeks of replayable history (Kafka), or when you'd rather not operate the thing at all (SQS and friends).

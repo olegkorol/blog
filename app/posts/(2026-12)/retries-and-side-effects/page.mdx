@@ -1,0 +1,220 @@
+---
+title: Before you add a retry, ask what happens if it already worked
+date: 2026-12-24
+description: A timeout doesn't mean a request failed. A small runnable demo where a simple retry sends 29 emails to 10 people, and how to retry side effects safely.
+tags:
+  [
+    dev,
+    backend,
+  ]
+keywords:
+  [
+    retries,
+    idempotency,
+    timeouts,
+    duplicate emails,
+    background jobs,
+    at-least-once delivery,
+  ]
+alternates:
+  canonical: /posts/retries-and-side-effects
+---
+
+import { Note } from '../../_components/diagram'
+
+Something fails now and then, so you wrap it in a retry. For reading data, that's usually fine. For anything that changes the world (sending an email, charging a card, ordering a parcel), it can turn one problem into a worse one, because the thing you're retrying may have already happened.
+
+## A timeout is not a failure
+
+When a request times out, you've learned one thing: **you stopped waiting**. The server may never have received the request, may still be working on it, or may have finished and lost the reply on the way back.
+
+So there aren't two outcomes, there are three:
+
+| Outcome | How you can tell | Retry? |
+|---|---|---|
+| It happened | You got a success response | No |
+| It definitely didn't happen | Connection refused, or an error the server guarantees means "nothing was done" | Yes |
+| You don't know | Timeout, dropped connection, crash in the middle | **Not blindly** |
+
+Most retry helpers fold the last two into one `catch`.
+
+## Watch it go wrong
+
+The three code blocks below form one file, `retry.ts`, which runs with [Bun](https://bun.sh) and has no dependencies. It starts with a fake mail provider that takes 100 ms per message. Like a real server, it carries on working after the caller has hung up.
+
+```ts filename="retry.ts"
+import { Database } from 'bun:sqlite'
+
+const people = Array.from({ length: 10 }, (_, i) => `user${i + 1}@example.com`)
+
+// A fake mail provider. It takes 100 ms per message, and hanging up on it
+// doesn't stop it, just like a real server.
+const inbox: string[] = []
+class Rejected extends Error {} // "I did NOT send this"
+let rejectOnce = 'user4@example.com'
+let loseReplyFor = 'user7@example.com'
+
+async function send(to: string) {
+  await Bun.sleep(100)
+  if (to === rejectOnce) {
+    rejectOnce = ''
+    throw new Rejected('503, try again later')
+  }
+  inbox.push(to)
+  if (to === loseReplyFor) {
+    loseReplyFor = ''
+    throw new Error('connection reset') // sent, but we never hear about it
+  }
+}
+
+const withTimeout = <T>(work: Promise<T>, ms: number) =>
+  Promise.race([work, Bun.sleep(ms).then(() => Promise.reject(new Error('timeout')))])
+```
+
+Now the obvious implementation: send the batch in one request with a timeout, and try up to three times.
+
+```ts filename="retry.ts"
+// --- Naive: one request for the whole batch, retry on any error ---
+async function naive() {
+  const batch = () => Promise.allSettled(people.map(async (to, i) => {
+    await Bun.sleep(i * 100) // the server works through the list in order
+    await send(to)
+  }))
+
+  const jobs: Promise<unknown>[] = []
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const job = batch()
+    jobs.push(job)
+    try {
+      await withTimeout(job, 500)
+      break
+    } catch (error) {
+      console.log(`attempt ${attempt}: ${(error as Error).message}`)
+    }
+  }
+  await Promise.all(jobs) // the "timed out" work finishes anyway
+}
+```
+
+The batch needs about a second and the caller waits half of one. All three attempts "fail", and all three carry on sending:
+
+```text
+attempt 1: timeout
+attempt 2: timeout
+attempt 3: timeout
+naive: 29 emails to 10 people
+```
+
+The caller reports a failure while nearly everyone has three copies. A longer timeout only hides this until the list grows.
+
+## Record each side effect, and claim it first
+
+The fix has four parts:
+
+1. **One unit of work per side effect.** One recipient, one record, one request. A slow or broken one no longer affects the rest.
+2. **Claim before you act.** Write "I'm about to send this" first, in a single atomic statement, so two workers can't both do it.
+3. **Retry only definite failures.** Anything ambiguous is stored as `unknown`.
+4. **If you can't write the record, don't send.**
+
+```ts filename="retry.ts"
+// --- Safer: one record per recipient, claimed before sending ---
+const db = new Database(':memory:')
+db.run(`CREATE TABLE sends (
+  job       TEXT    NOT NULL,
+  recipient TEXT    NOT NULL,
+  status    TEXT    NOT NULL,  -- sending | sent | failed | unknown
+  attempts  INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (job, recipient)
+)`)
+
+const claim = db.query(`
+  INSERT INTO sends (job, recipient, status) VALUES (?1, ?2, 'sending')
+  ON CONFLICT (job, recipient) DO UPDATE
+    SET status = 'sending', attempts = sends.attempts + 1
+    WHERE sends.status = 'failed' AND sends.attempts < 3
+  RETURNING attempts`)
+
+const finish = db.query(`UPDATE sends SET status = ?3 WHERE job = ?1 AND recipient = ?2`)
+
+async function sendOnce(job: string, to: string) {
+  if (!claim.get(job, to)) return // already sent, in flight, or unknown
+
+  try {
+    await withTimeout(send(to), 500)
+    finish.run(job, to, 'sent')
+  } catch (error) {
+    finish.run(job, to, error instanceof Rejected ? 'failed' : 'unknown')
+  }
+}
+
+const runJob = async (job: string) => {
+  for (const to of people) await sendOnce(job, to)
+}
+
+function report(label: string) {
+  console.log(`${label}: ${inbox.length} emails to ${new Set(inbox).size} people`)
+}
+
+await naive()
+report('naive')
+
+inbox.length = 0
+rejectOnce = 'user4@example.com'
+loseReplyFor = 'user7@example.com'
+
+await runJob('newsletter-42')
+report('safer, first run')
+await runJob('newsletter-42') // the whole job is delivered again
+report('safer, after a redelivery')
+await runJob('newsletter-42')
+report('safer, after another one')
+
+console.log(db.query(`SELECT recipient, status, attempts FROM sends WHERE status != 'sent' OR attempts > 1`).all())
+```
+
+The whole job can now be delivered as often as you like:
+
+```text
+safer, first run: 9 emails to 9 people
+safer, after a redelivery: 10 emails to 10 people
+safer, after another one: 10 emails to 10 people
+[
+  {
+    recipient: "user4@example.com",
+    status: "sent",
+    attempts: 2,
+  }, {
+    recipient: "user7@example.com",
+    status: "unknown",
+    attempts: 1,
+  }
+]
+```
+
+`user4` was rejected outright, so the next run retried it. `user7` is `unknown`: the message did arrive, but the code has no way of knowing that, so it leaves it alone.
+
+The whole trick is in `ON CONFLICT … DO UPDATE … WHERE`. A new row is claimed. An existing row is claimed again only if it failed for certain and has attempts left. In every other case the statement returns nothing. The same statement works in Postgres, with `$1` and `$2` as placeholders. The demo keeps its table in memory, so a real one needs to live on disk, with a timestamp you can use to age rows out.
+
+## What to do with "unknown"
+
+Not retrying means some messages may never arrive. You're choosing between "maybe twice" and "maybe never", and the right answer depends on the action. A second newsletter is annoying, a second charge is much worse, and a password reset is better sent twice than not at all.
+
+You can often turn "unknown" back into a fact:
+
+- **Idempotency keys.** If the provider accepts one, derive it from `job` + `recipient` and send the same key on every attempt. Check how long it's remembered: [Stripe](https://docs.stripe.com/api/idempotent_requests), for example, may delete keys once they're 24 hours old, after which a reused key counts as a new request.
+- **Ask.** Look the operation up by your own reference, or wait for the provider's delivery webhook.
+- **Show a person.** A short list of unknowns is something a human can resolve.
+
+<Note tone="warn" title="Crashes leave rows in “sending”">
+If the process dies between the claim and the result, the row stays `sending`. Don't have a cleanup job reset it to `failed`. After a while, move it to `unknown`, because you can't tell whether the message left.
+</Note>
+
+## Checklist
+
+- [ ] Does this retry repeat a read, or an action?
+- [ ] Is a timeout treated as "unknown" rather than "failed"?
+- [ ] Is there a durable record per side effect, claimed atomically before acting?
+- [ ] Are retries limited in number **and** in age? Nobody wants last week's reminder today.
+- [ ] Can you see the unknown and half-finished jobs somewhere?
+
+Retries also come from places you didn't write: queue redeliveries, webhook senders, and people clicking a button twice. A [Redis Streams consumer](/posts/redis-streams-lost-messages) that claims idle messages, for instance, will hand you the same message again after a crash. Make the action safe to repeat and it no longer matters where the repeat came from.

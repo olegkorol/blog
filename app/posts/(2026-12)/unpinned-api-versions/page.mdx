@@ -1,0 +1,124 @@
+---
+title: Which API version are you on if you never chose one?
+date: 2026-12-24
+description: Leave out the version header and the provider picks for you, sometimes changing its mind without any deploy on your side. How GitHub, Stripe, Shopify, Polar and Azure handle it, and how to pin.
+tags:
+  [
+    dev,
+    api,
+    backend,
+  ]
+keywords:
+  [
+    api versioning,
+    version pinning,
+    Polar-Version,
+    Polar API 2027-01,
+    X-GitHub-Api-Version,
+    Stripe-Version,
+    Shopify API version,
+    breaking changes,
+  ]
+alternates:
+  canonical: /posts/unpinned-api-versions
+---
+
+import { Note } from '../../_components/diagram'
+
+You lock your dependencies with a lockfile. The APIs you call over HTTP have versions too, and if your requests don't name one, someone else chooses it. That choice can change on a date in the provider's calendar, with no deploy, no diff and no failing build on your side.
+
+## Five providers, five behaviours
+
+| Provider | If you don't choose a version |
+|---|---|
+| [GitHub REST](https://docs.github.com/en/rest/about-the-rest-api/api-versions) | You get `2022-11-28`. When a version is retired, unversioned requests move to the next oldest supported one |
+| [Stripe](https://docs.stripe.com/api-versions) | You get your account's default, set by your first request (recent official SDKs pin their own) |
+| [Shopify](https://shopify.dev/docs/api/usage/versioning) | The version is in the URL, so you always name one. Ask for one that's no longer accessible and you're "fallen forward" to the oldest one that is |
+| [Polar](https://polar.sh/docs/api-reference/2027-01/versioning) | You get the current version, which changes every quarter |
+| Azure, per its [API guidelines](https://github.com/microsoft/api-guidelines/blob/vNext/azure/Guidelines.md) | The request fails: `api-version` is required |
+
+As of December 2026. Azure's answer is the least convenient on day one, but the version your requests use only changes when you change it. It can still be retired.
+
+## See it for yourself
+
+Some APIs tell you in a response header which version served the request. You don't even need a token. GitHub:
+
+```bash
+curl -sSI https://api.github.com/repos/octocat/Hello-World | grep -i api-version
+# x-github-api-version-selected: 2022-11-28
+```
+
+Polar:
+
+```bash
+curl -sS -D - -o /dev/null https://api.polar.sh/v1/products/ | grep -i polar-version
+# polar-version: 2026-10
+```
+
+That second command is worth running again after **11 January 2027**, when Polar's [`2027-01` becomes the current version](https://polar.sh/docs/changelog/api). Anyone sending no header moves to it that day. Among its changes:
+
+- Checkout creation takes a `products` array. `product_id` and `product_price_id` are gone.
+- Sending `null` for a non-nullable field in an update is now a validation error.
+- Referencing the same customer by both Polar ID and external ID is rejected.
+- Event ingestion requires a credential scoped to a single organisation.
+- Several old fields are removed from responses **and webhook payloads**.
+
+## How to pin
+
+### 1. Set the version in one place
+
+Send it from a single client wrapper, so no call can forget it:
+
+```ts filename="github.ts"
+const VERSION = '2026-03-10'
+
+export async function github(path: string, init: RequestInit = {}) {
+  const headers = new Headers(init.headers)
+  headers.set('Authorization', `Bearer ${process.env.GITHUB_TOKEN}`)
+  headers.set('X-GitHub-Api-Version', VERSION)
+
+  const res = await fetch(`https://api.github.com${path}`, { ...init, headers })
+
+  const served = res.headers.get('x-github-api-version-selected')
+  if (served && served !== VERSION) {
+    console.warn(`GitHub API: asked for ${VERSION}, got ${served}`)
+  }
+  const sunset = res.headers.get('sunset')
+  if (sunset) console.warn(`GitHub API ${VERSION} goes away on ${sunset}`)
+
+  return res
+}
+```
+
+The two checks cost a few lines. The first catches a pin that isn't taking effect. The second gives you notice: GitHub adds `Deprecation` and `Sunset` headers as a version approaches retirement.
+
+### 2. Pin webhooks separately
+
+A header on your requests says nothing about what gets sent **to** you. Stripe and Polar let you set an API version on each webhook endpoint. Check every endpoint, in the sandbox and in production, and make sure your handlers can read that version's payloads.
+
+### 3. Know what your SDK does
+
+Many SDKs pin a version for you. That's helpful, and it also means **upgrading the SDK can upgrade your API version**. Read the release notes for major bumps with that in mind. An old SDK may send no version at all, which puts you back on the provider's default. Tools pin too: `gh api` sends `X-GitHub-Api-Version: 2022-11-28` itself (run it with `GH_DEBUG=api` to see), so it won't show you what your own code gets.
+
+### 4. Put the retirement date in your calendar
+
+<Note tone="warn" title="A pin is a delay, not a fix">
+Pinned versions get retired. Afterwards you either get an error (GitHub answers `410 Gone`) or get moved to another version (Shopify). Polar supports each stable version for about six months: three as current, three as deprecated.
+</Note>
+
+Pinning changes *when* you upgrade: on a day you choose, with tests, instead of on a day the provider chooses.
+
+## A ten-minute audit
+
+1. List every third-party API you call, including the ones behind SDKs.
+2. For each: does it have versions? Which one do your requests ask for?
+3. Do your webhook endpoints have a version set?
+4. When is that version retired?
+
+To find your own HTTP calls, search for the hostnames as well as the client libraries:
+
+```bash
+grep -rnE "api\.(github|stripe|polar)\.|myshopify\.com" --exclude-dir=node_modules .
+```
+
+Every hit that doesn't send a version is following someone else's schedule.

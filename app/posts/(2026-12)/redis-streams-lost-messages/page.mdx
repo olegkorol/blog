@@ -1,0 +1,207 @@
+---
+title: Four ways a Redis Streams consumer group loses messages
+date: 2026-12-24
+description: Consumer groups can give you at-least-once delivery, but only if your code does its part. Four failure modes reproduced on Redis 8.12, with fixes.
+tags:
+  [
+    dev,
+    redis,
+    backend,
+  ]
+keywords:
+  [
+    redis streams,
+    consumer groups,
+    XAUTOCLAIM,
+    XACKDEL,
+    XNACK,
+    XGROUP DELCONSUMER,
+    pending entries list,
+    lost messages,
+  ]
+alternates:
+  canonical: /posts/redis-streams-lost-messages
+---
+
+import { Note } from '../../_components/diagram'
+
+Redis Streams with consumer groups make a nice lightweight job queue. Every message handed to a consumer is remembered in the group's **pending entries list** (PEL) until the consumer acknowledges it with `XACK`. That list is what gives you at-least-once delivery, and there are several easy ways to defeat it.
+
+I reproduced everything here on Redis 8.12. The examples in the first three sections each start from an empty database with one group, one message and one worker that has read it but not finished:
+
+```bash
+XGROUP CREATE orders workers $ MKSTREAM
+XADD orders 1-1 order 1001
+XREADGROUP GROUP workers w1 STREAMS orders >
+```
+
+Now imagine `w1` crashes.
+
+## 1. Nobody ever reads pending messages again
+
+The typical worker loop reads with the special ID `>`, which means "messages **never delivered** to anyone in this group". Our message has been delivered, so it won't show up again:
+
+```text
+> XREADGROUP GROUP workers w1 STREAMS orders >
+(nil)
+
+> XPENDING orders workers
+1) (integer) 1
+2) "1-1"
+3) "1-1"
+4) 1) 1) "w1"
+      2) "1"
+```
+
+Restarting the worker doesn't help if it only ever reads `>`. A restarted `w1` could ask for its own pending entries by passing `0` instead of `>`, but a replacement with a new name never sees them, and the message sits in the PEL forever.
+
+**Fix:** claim idle entries as part of the loop. `XAUTOCLAIM` (Redis 6.2+) moves entries that have been idle for a given time to another consumer, here `w2` after 1,000 ms:
+
+```text
+> XAUTOCLAIM orders workers w2 1000 0
+1) "0-0"
+2) 1) 1) "1-1"
+      2) 1) "order"
+         2) "1001"
+3) (empty array)
+```
+
+The first element is a cursor, so pass it back as the start ID and keep calling until it returns `0-0`. From Redis 8.4, `XREADGROUP` can do both jobs in one call: `CLAIM 1000` returns idle pending entries first, then new ones.
+
+```bash
+XREADGROUP GROUP workers w2 CLAIM 1000 STREAMS orders >
+```
+
+Three things to get right:
+
+- **Set the idle time above your slowest job**, or a second worker will take a message the first is still processing. For long jobs, have the worker reset the idle time now and then with `XCLAIM … JUSTID`.
+- **Cap the deliveries.** A message that always crashes its handler would otherwise come back forever. `XPENDING` with a range shows how often each entry has been delivered. Past your limit, copy it to a dead-letter stream and acknowledge it.
+- **Expect duplicates.** A crash after the work but before the `XACK` means the work runs again. See [retrying side effects safely](/posts/retries-and-side-effects).
+
+<Note title="Redis 8.8+: XNACK">
+A worker that knows it can't finish can hand a message back without waiting for the idle time. During a shutdown, use `XNACK orders workers SILENT IDS 1 1-1`, which doesn't count the delivery. If the handler itself failed, use `FAIL`, which does. The `FATAL` mode marks a poison message by setting its delivery count to the maximum integer. In my test it was still returned by `XREADGROUP … CLAIM`, so your consumer still has to check the count and dead-letter it.
+</Note>
+
+## 2. Deleting a consumer deletes its pending messages
+
+Cleaning up old consumers is good hygiene, especially when every deploy creates consumers with new names. But look at what happens if one still owns work:
+
+```text
+> XGROUP DELCONSUMER orders workers w1
+(integer) 1
+
+> XPENDING orders workers
+1) (integer) 0
+2) (nil)
+3) (nil)
+4) (nil)
+
+> XAUTOCLAIM orders workers w2 0 0
+1) "0-0"
+2) (empty array)
+3) (empty array)
+
+> XLEN orders
+(integer) 1
+```
+
+The message is still in the stream, but the group has forgotten that it was never finished. The [documentation](https://redis.io/docs/latest/commands/xgroup-delconsumer/) says so: pending messages become unclaimable. Watch for this in shutdown handlers and "remove idle consumers" jobs. An idle consumer is exactly the kind that may have crashed while holding work.
+
+**Fix:** delete only consumers with nothing pending, and do the check and the delete atomically:
+
+```lua filename="remove-consumer.lua"
+-- KEYS[1] = stream, ARGV[1] = group, ARGV[2] = consumer
+local pending = redis.call('XPENDING', KEYS[1], ARGV[1], '-', '+', 1, ARGV[2])
+if #pending > 0 then
+  return -1 -- still owns work: claim it first
+end
+return redis.call('XGROUP', 'DELCONSUMER', KEYS[1], ARGV[1], ARGV[2])
+```
+
+```bash
+redis-cli --eval remove-consumer.lua orders , workers w1
+```
+
+## 3. Removing a message that isn't done
+
+Many workers delete entries after acknowledging them to keep the stream small: `XACK`, then `XDEL`. Now suppose the `XACK` fails, and a helper around your Redis client logs the error and returns `0`. If the code carries on to `XDEL`, the entry is gone while still pending. The next claim finds nothing to process and quietly cleans up:
+
+```text
+> XDEL orders 1-1
+(integer) 1
+
+> XAUTOCLAIM orders workers w2 0 0
+1) "0-0"
+2) (empty array)
+3) 1) "1-1"
+```
+
+That third element lists IDs that were pending but no longer exist. It's worth logging, because each one is a message you may have lost.
+
+**Fix:** delete only after `XACK` returns `1`, or use `XACKDEL` (Redis 8.2+), which does both atomically.
+
+With **more than one consumer group** there's a catch. By default, `XACKDEL` removes the entry even if other groups haven't read it yet. Use the `ACKED` option, which deletes only once every group is done:
+
+```text
+# two groups, "billing" and "email"; only billing has read 1-1 so far
+> XACKDEL orders billing ACKED IDS 1 1-1
+1) (integer) 2          # acknowledged, but another group still needs it
+> XREADGROUP GROUP email w1 STREAMS orders >
+   ...                  # "email" still gets the message
+> XACKDEL orders email ACKED IDS 1 1-1
+1) (integer) 1          # last one: deleted
+```
+
+**Trimming does the same damage.** `XADD orders MAXLEN 1 …` removed my pending entry just like `XDEL` did. On Redis 8.2+, `XADD` and `XTRIM` also accept `ACKED`: with `XADD orders ACKED MAXLEN 1 …` the pending entry survived, and the stream simply held two entries.
+
+## 4. The message was never written
+
+The producer can lose messages too. This pattern is everywhere:
+
+```ts
+async function publish(event: Record<string, string>) {
+  try {
+    return await redis.xadd('orders', '*', ...Object.entries(event).flat())
+  } catch (error) {
+    logger.error(error)
+    return null // and the caller carries on as if all is well
+  }
+}
+```
+
+`XADD` fails during restarts, failovers and network blips, and when Redis is out of memory:
+
+```text
+> XADD orders * order 1001
+(error) OOM command not allowed when used memory > 'maxmemory'.
+```
+
+**Fix:** retry a few times with backoff, then let the error reach the caller. Don't acknowledge an incoming message until everything it was supposed to publish is written.
+
+A retry can create a duplicate if the first write succeeded and only the reply was lost. Redis 8.6 added idempotent publishing for this. Give each producer and message a stable ID:
+
+```text
+> XADD orders IDMP api order-1001 * order 1001
+"1798097114609-0"
+> XADD orders IDMP api order-1001 * order 1001
+"1798097114609-0"
+> XLEN orders
+(integer) 1
+```
+
+By default Redis remembers an ID for 100 seconds, and at most 100 IDs per producer. You can raise both with `XCFGSET`, but this is for quick retries, not replays days later.
+
+If an event must survive even a long Redis outage, write it to your database in the same transaction as the change that caused it, and have a separate process publish it from there (the outbox pattern).
+
+## Checklist
+
+- [ ] The worker loop claims idle pending entries, not only new ones
+- [ ] The claim idle time is longer than the slowest job
+- [ ] Deliveries are capped, with a dead-letter stream
+- [ ] Consumers with pending entries are never deleted
+- [ ] Entries are deleted or trimmed only once every group has finished with them
+- [ ] A failed `XADD` is an error, not a log line
+- [ ] Persistence and replication match your expectations: with AOF on and `appendfsync everysec`, a crash can cost about a second of writes, and a failover can drop the latest ones
+- [ ] You alert on the size and age of the pending list
+
+The last one catches stuck messages while you can still recover them.
