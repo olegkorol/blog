@@ -69,7 +69,7 @@ brew install psviderski/tap/uncloud
 Then point it at a fresh server. Uncloud supports Ubuntu 22.04+ and Debian 11+ on amd64 or arm64, with at least 1 vCPU and 512 MB of RAM. You need SSH key access as `root` or as a user with passwordless `sudo`:
 
 ```bash
-uc machine init root@203.0.113.10 --name vps-1
+uc machine init root@xxx.yy.zz.aa --name vps-1
 ```
 
 That single command:
@@ -78,13 +78,13 @@ That single command:
 2. installs `uncloudd` as a systemd service,
 3. creates the WireGuard interface and a Docker network attached to it,
 4. deploys Caddy on ports 80 and 443,
-5. reserves a free cluster domain like `x7k2qa.uncld.dev` and points it at the machine's IP,
+5. reserves a free cluster domain like `xyz123.uncld.dev` and points it at the machine's IP,
 6. writes a context to `~/.config/uncloud/config.yaml` so that later `uc` commands know where to go.
 
 Adding a second machine (another cloud, or bare metal) is the same idea:
 
 ```bash
-uc machine add root@198.51.100.20 --name home-1
+uc machine add root@xxx.yy.zz.xx --name home-1
 ```
 
 <Note>
@@ -109,8 +109,8 @@ current_context: default
 contexts:
   default:
     connections:
-      - ssh: root@203.0.113.10
-      - ssh: root@203.0.113.11 # tried next if the first one doesn't answer
+      - ssh: root@xxx.yy.zz.aa
+      - ssh: root@xxx.yy.zz.xx # tried next if the first one doesn't answer
 ```
 
 `uc ctx ls` lists your contexts and `uc ctx use <name>` switches between them. If you run more than one cluster, pin the right one inside the Compose file with a top-level `x-context: prod`, so a deploy from the wrong terminal tab can't reach the wrong cluster.
@@ -226,20 +226,21 @@ Two services claiming the same hostname usually don't take the cluster down: Unc
 
 There are two ways to do it.
 
-**The cluster domain.** `uc machine init` reserved something like `x7k2qa.uncld.dev`, and Uncloud keeps its wildcard record in sync with the IPs of your public machines. Any service with a port but no hostname is immediately reachable at `https://<service>.x7k2qa.uncld.dev`. That's great for previews and internal tools. `uc dns show` prints the domain.
+**The cluster domain.** `uc machine init` reserved something like `xyz123.uncld.dev`, and Uncloud keeps its wildcard record in sync with the IPs of your public machines. Any service with a port but no hostname is immediately reachable at `https://<service>.xyz123.uncld.dev`. That's great for previews and internal tools. `uc dns show` prints the domain.
 
-**Your own domain.** Point your names *at the cluster domain* rather than at raw IPs, so that adding or replacing a machine never requires a DNS change. This is the layout I use for an app with an API, a marketing site and a staging environment:
+**Your own domain.** Point your names *at a name under the cluster domain* (the wildcard), not at raw IPs, so that adding or replacing a machine never requires a DNS change. The bare cluster domain itself has no record — only the wildcard `*.xyz123.uncld.dev` does — so a CNAME to `xyz123.uncld.dev` won't resolve. This is the layout I use for an app with an API, a marketing site and a staging environment:
 
 | Host | Type | Value | Serves |
 |---|---|---|---|
-| `@` | ALIAS / ANAME (or A) | `x7k2qa.uncld.dev` (or the machine IP) | Production web |
-| `api` | CNAME | `x7k2qa.uncld.dev` | Production API |
-| `staging` | CNAME | `x7k2qa.uncld.dev` | Staging web |
-| `*.staging` | CNAME | `x7k2qa.uncld.dev` | Staging API, and any future staging service |
+| `@` | ALIAS / ANAME (or A) | `web.xyz123.uncld.dev` (or the machine IP) | Production web |
+| `api` | CNAME | `api.xyz123.uncld.dev` | Production API |
+| `staging` | CNAME | `staging.xyz123.uncld.dev` | Staging web |
+| `*.staging` | CNAME | `api.xyz123.uncld.dev` | Staging API, and any future staging service |
 
 Some DNS rules to keep in mind:
 
 - **The apex can't be a CNAME.** Use your provider's ALIAS/ANAME/CNAME-flattening, or a plain A record per public machine.
+- **The bare cluster domain has no DNS record.** Uncloud maintains only the wildcard `*.xyz123.uncld.dev`, so point CNAMEs and ALIAS targets at names under it (any label works — the wildcard answers them all with the same Caddy IPs).
 - **A wildcard doesn't cover the name it sits under.** `*.staging.example.com` matches `api.staging.example.com` but not `staging.example.com`, which needs its own record.
 - **Putting staging under a `staging.` subdomain pays off.** One wildcard covers every future staging service, and you can scope staging cookies to `.staging.example.com` so they never reach production.
 - **DNS is not routing.** Every hostname resolves to the same Caddy instances, and Caddy routes by `Host` header. A record without an `x-ports` entry behind it just gets a TLS error, and Caddy only requests certificates for hostnames a deployed service lists.
@@ -299,7 +300,7 @@ uc deploy -f compose.uncloud.yaml           # every time after
 
 ### Backups, restores and one-off commands
 
-The database has no published port, but there are two ways in. `uc proxy shop-db 5432` tunnels it to `localhost:5432` for your GUI client of choice, and `uc exec` runs commands inside any container (with `-T` it pipes stdin and stdout like `docker exec -i`):
+The database has no published port, but there are two ways in. `uc proxy shop-db 5432:5432` tunnels it to `localhost:5432` for your GUI client of choice, and `uc exec` runs commands inside any container (with `-T` it pipes stdin and stdout like `docker exec -i`):
 
 ```bash
 # Backup to your laptop
@@ -396,8 +397,8 @@ current_context: ci
 contexts:
   ci:
     connections:
-      - ssh: "root@203.0.113.10"
-      - ssh: "root@203.0.113.11"
+      - ssh: "root@xxx.yy.zz.aa"
+      - ssh: "root@xxx.yy.zz.xx"
 ```
 
 …and point `UNCLOUD_CONFIG` at it.
@@ -445,7 +446,7 @@ uc image ls shop/shop-api           # list this service's tags
 uc image rm --yes shop/shop-api:<old-tag> ...
 ```
 
-Don't run `docker image prune -a` on a shared machine. It also removes images that belong to other repos' stopped services. Also watch for failed `x-pre_deploy` containers, which Uncloud keeps for inspection: they hold on to their image until you `uc rm` them.
+Don't run `docker image prune -a` on a shared machine. It deletes every image that no container on the machine references — including older versions of other repos' services, so their rollback images disappear. Also watch for failed `x-pre_deploy` containers, which Uncloud keeps for inspection: they hold on to their image until you remove the container (`docker rm` on the machine — there's no per-container removal in `uc`).
 
 ## Checklist
 
@@ -457,7 +458,7 @@ The short version of everything above:
 - [ ] A `healthcheck` with `start_interval` on every service
 - [ ] Databases pinned with `x-machines`, never published, with a long password
 - [ ] First deploy: database alone, then everything
-- [ ] Hostnames CNAMEd to the cluster domain, staging under its own wildcard
+- [ ] Hostnames CNAMEd to names under the cluster domain (never the bare domain), staging under its own wildcard
 - [ ] Operator scripts bundled into the image, config files baked in rather than bind-mounted
 - [ ] A backup that actually runs on a schedule, and a restore you've tested once
 - [ ] Old images pruned after each deploy, and `df -h` checked now and then
